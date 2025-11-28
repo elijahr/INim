@@ -1,13 +1,14 @@
 # Package
 
 skipDirs      = @["tests"]
-version       = "1.0.0"
+version       = "1.1.0"
 author        = "Andrei Regiani"
 description   = "Interactive Nim Shell / REPL / Playground"
 license       = "MIT"
-installDirs   = @["inimpkg"]
+installDirs   = @["inimpkg", "src"]
 installExt    = @["nim"]
-bin           = @["inim"]
+bin           = @["inim", "inimrpc"]
+srcDir        = "src"
 
 # Dependencies
 

@@ -4,7 +4,10 @@
 # inimlib - Library API for inim (Interactive Nim)
 # Designed for embedding in debuggers and other tools.
 
-import std/[os, osproc, strformat, strutils, times, sequtils, json]
+import std/[os, osproc, strformat, strutils, times, sequtils, json, random, streams]
+
+# Seed RNG once at module load for temp file uniqueness
+randomize()
 
 const
   NimblePkgVersion* {.strdefine.} = "0.7.0-lib"
@@ -24,6 +27,10 @@ import typetraits
 """
 
 type
+  InimContextError* = object of CatchableError
+    ## Raised when injected context fails to compile
+    compilerOutput*: string
+
   EvalErrorKind* = enum
     eekNone = "none"
     eekCompilation = "compilation"
@@ -77,24 +84,58 @@ proc newDefaultConfig*(): InimSessionConfig =
 proc generateTempPath(): string =
   ## Generate a unique temporary file path
   let uniquePrefix = epochTime().int
-  getTempDir() / fmt"inimlib_{uniquePrefix}.nim"
+  let randomSuffix = rand(int.high)
+  getTempDir() / fmt"inimlib_{uniquePrefix}_{randomSuffix}.nim"
 
-proc compileCode(session: InimSession): tuple[output: string, exitCode: int] =
+proc compileCode(session: InimSession): tuple[output: string, exitCode: int, timedOut: bool] =
   ## Compile and run the buffer file
-  let compileCmd = [
-    session.config.nimBinary,
+  ## Returns (output, exitCode, timedOut)
+  var args = @[
     "compile",
     "--run",
     "--verbosity=0",
-    session.config.flags,
     "--hints=off",
     "--path=./",
-    "--passL:-w",
-    session.bufferSource
-  ].filterIt(it.len > 0).join(" ")
+    "--passL:-w"
+  ]
 
-  # Use poStdErrToStdOut to capture stderr as well
-  result = execCmdEx(compileCmd, options = {poUsePath, poStdErrToStdOut})
+  # Add custom flags if provided
+  if session.config.flags.len > 0:
+    for flag in session.config.flags.splitWhitespace():
+      if flag.len > 0:
+        args.add(flag)
+
+  args.add(session.bufferSource)
+
+  let process = startProcess(
+    session.config.nimBinary,
+    args = args,
+    options = {poUsePath, poStdErrToStdOut}
+  )
+  defer: process.close()
+
+  # Use polling loop for reliable cross-platform timeout
+  let startTime = epochTime()
+  let timeoutSec = if session.config.timeoutMs > 0: session.config.timeoutMs.float / 1000.0 else: -1.0
+  const pollIntervalMs = 50  # Check every 50ms
+
+  while true:
+    # Check if process finished
+    if not process.running():
+      result.exitCode = process.peekExitCode()
+      result.output = process.outputStream.readAll()
+      return
+
+    # Check for timeout
+    if timeoutSec > 0 and (epochTime() - startTime) > timeoutSec:
+      process.kill()
+      discard process.waitForExit()  # Reap the process
+      result.timedOut = true
+      result.exitCode = -1
+      result.output = "Evaluation timed out after " & $session.config.timeoutMs & "ms"
+      return
+
+    sleep(pollIntervalMs)
 
 proc bufferRestoreValidCode(session: InimSession) =
   ## Reset buffer to last known good state
@@ -176,14 +217,17 @@ proc destroy*(session: InimSession) =
   if fileExists(session.bufferSource):
     removeFile(session.bufferSource)
 
-  # Remove compiled binary (same name without .nim)
-  let binaryPath = session.bufferSource[0..^5]
-  if fileExists(binaryPath):
-    removeFile(binaryPath)
+  # Remove compiled binary (same name without .nim extension)
+  if session.bufferSource.len >= 5 and session.bufferSource.endsWith(".nim"):
+    let binaryPath = session.bufferSource[0..^5]
+    if fileExists(binaryPath):
+      removeFile(binaryPath)
 
 proc injectContext*(session: InimSession, declarations: string) =
   ## Inject variable declarations into the session
   ## These will be available for all subsequent evaluations
+  ##
+  ## Raises InimContextError if the context fails to compile.
   ##
   ## Example:
   ##   session.injectContext("""
@@ -194,11 +238,14 @@ proc injectContext*(session: InimSession, declarations: string) =
   session.bufferRestoreValidCode()
 
   # Recompile to validate context
-  let (_, exitCode) = session.compileCode()
+  let (compileOutput, exitCode, _) = session.compileCode()
   if exitCode != 0:
-    # Context didn't compile - restore without it
+    # Context didn't compile - restore without it and raise
     session.injectedContext = ""
     session.bufferRestoreValidCode()
+    var err = newException(InimContextError, "Injected context failed to compile")
+    err.compilerOutput = compileOutput
+    raise err
 
 proc clearContext*(session: InimSession) =
   ## Clear any injected context
@@ -275,7 +322,16 @@ proc evaluate*(session: InimSession, expression: string): EvalResult =
     return
 
   # Compile the buffer
-  let (output, exitCode) = session.compileCode()
+  let (output, exitCode, timedOut) = session.compileCode()
+
+  # Handle timeout
+  if timedOut:
+    session.bufferRestoreValidCode()
+    result.error = output
+    result.errorKind = eekTimeout
+    session.tempIndentCode = ""
+    session.previouslyIndented = false
+    return
   result.rawCompilerOutput = output
 
   if exitCode == 0:
@@ -293,7 +349,10 @@ proc evaluate*(session: InimSession, expression: string): EvalResult =
     session.currentOutputLine = lines.len - 1
 
     # Roll back echoes (don't persist in validCode)
-    if "echo" in currentExpression:
+    # Use precise matching to avoid false positives like "echoServer"
+    let stripped = currentExpression.strip()
+    if stripped.startsWith("echo ") or stripped.startsWith("echo(") or
+       stripped == "echo" or "\necho " in currentExpression:
       session.bufferRestoreValidCode()
 
   else:
@@ -312,7 +371,15 @@ proc evaluate*(session: InimSession, expression: string): EvalResult =
       session.buffer.writeLine(echoExpr)
       session.buffer.flushFile()
 
-      let (echoOutput, echoExitCode) = session.compileCode()
+      let (echoOutput, echoExitCode, echoTimedOut) = session.compileCode()
+
+      if echoTimedOut:
+        session.bufferRestoreValidCode()
+        result.error = echoOutput
+        result.errorKind = eekTimeout
+        session.tempIndentCode = ""
+        session.previouslyIndented = false
+        return
 
       if echoExitCode == 0:
         # Extract type from original error
@@ -451,6 +518,16 @@ let debugName: string = "test"
     assert not r.success
     assert r.errorKind == eekCompilation
 
+    # Test bad context injection raises exception
+    var caughtException = false
+    try:
+      session.injectContext("let badSyntax = ")  # Invalid Nim
+    except InimContextError as e:
+      caughtException = true
+      echo "Caught expected InimContextError: ", e.msg
+      assert e.compilerOutput.len > 0, "Expected compiler output in exception"
+    assert caughtException, "Expected InimContextError for bad context"
+
     # Test multiline
     r = session.evaluateMultiline("""
 proc add(a, b: int): int =
@@ -463,6 +540,21 @@ proc add(a, b: int): int =
     assert r.success
     assert r.output == "30", "Expected '30' but got '" & r.output & "'"
     assert r.nimType == "int", "Expected type 'int' but got '" & r.nimType & "'"
+
+    # Test timeout functionality
+    echo "Testing timeout..."
+    var shortConfig = newDefaultConfig()
+    shortConfig.timeoutMs = 1000  # 1 second timeout
+    let timeoutSession = newInimSession(shortConfig)
+    defer: timeoutSession.destroy()
+
+    r = timeoutSession.evaluateMultiline("""
+while true:
+  discard
+""")
+    echo "Timeout test: ", r
+    assert not r.success, "Expected failure for infinite loop"
+    assert r.errorKind == eekTimeout, "Expected timeout error, got: " & $r.errorKind
 
     echo "All tests passed!"
 

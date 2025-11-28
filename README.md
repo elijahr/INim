@@ -41,6 +41,31 @@ The config allows you to change the defaults for:
 * Features
   * `withTools`: Enable built in tools
 
+## Library API
+
+Embed INim in your own programs:
+
+```nim
+import inimlib
+
+let session = newInimSession()
+defer: session.destroy()
+
+echo session.evaluate("1 + 2").output  # "3"
+```
+
+See `src/inimlib.nim` for full API including `injectContext()` for debugger integrations.
+
+## RPC Server
+
+JSON-RPC 2.0 server for external tools:
+
+```bash
+nim c -r src/inimrpc.nim
+```
+
+Methods: `initialize`, `evaluate`, `evaluateMultiline`, `injectContext`, `clearContext`, `reset`, `shutdown`
+
 ## Contributing
 
 Pull requests and suggestions are welcome.

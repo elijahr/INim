@@ -1,6 +1,8 @@
 nimcache/
 src/inim
 src/inim.exe
+src/inimlib
+src/inimrpc
 inim_*
 temp.nim
 temp
